@@ -1,4 +1,4 @@
--- IVY v3.5: weapon loadouts and clothes in one menu
+-- IVY v3.6: weapon loadouts and clothes in one menu
 -- For LMB 0.9.1 + VISE 1.2.1 (game build 1.0.2.1). Offline story mode only.
 --
 -- Open and close: F6, or RB + D-pad right on the controller. Pick Weapon Loadouts, Clothes or another mod.
@@ -2640,5 +2640,5 @@ vise.on_unload(function(reason)
     jobs, temporary = {}, {}
 end)
 
-log("v3.5 loaded, " .. plural(#loadouts, "loadout") .. ", " .. plural(Wardrobe ~= nil and #Wardrobe.outfits or 0, "outfit") .. ", menu " .. MENU_KEY
+log("v3.6 loaded, " .. plural(#loadouts, "loadout") .. ", " .. plural(Wardrobe ~= nil and #Wardrobe.outfits or 0, "outfit") .. ", menu " .. MENU_KEY
     .. (UI ~= nil and " or " .. table.concat(menu_pad, " + ") or ""))

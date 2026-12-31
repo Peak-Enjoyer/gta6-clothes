@@ -484,7 +484,13 @@ local function insert(set, entry)
     if try(entry.look) then
         return true
     elseif Data.lenders(entry.item) ~= nil then
-        return false -- borrowed clothes: another way to wear it would come without its fabric
+        -- Clothes of the game's people: only the ways that are known, another one comes without its fabric.
+        for _, look in ipairs(Data.looks(entry.item) or {}) do
+            if look ~= entry.look and try(look) then
+                return true
+            end
+        end
+        return false
     end
     for _, look in ipairs(Data.looks(entry.item) or {}) do
         if look ~= entry.look and try(look) then
@@ -629,8 +635,42 @@ local function load_step()
     job = nil
 end
 
+-- While the game loads (a save, a mission) it reads a lot of clothes itself, and it stops when there is no
+-- room left for them. So nothing is borrowed then, and what is not worn goes back at once.
+local dark, dark_until = false, 0
+local function is_loading()
+    if call("CAMERA::IS_SCREEN_FADED_OUT", "->b") == true then
+        if not dark then
+            dark = true
+            for _, loan in pairs(lent) do
+                loan.used = -KEEP_LENT
+            end
+            if job ~= nil and job.step == "lend" then
+                wanted = wanted or job.look
+                stop()
+            end
+            tidy_lent(Dress.last, false)
+        end
+        dark_until = clock + 3
+    elseif clock >= dark_until then
+        dark = false
+    end
+    return dark
+end
+
+local function needs_loan(look)
+    for _, entry in ipairs(look) do
+        local models = Data.lenders(entry.item)
+        if models ~= nil and models[1] ~= nil and lent[models[1]] == nil then
+            return true
+        end
+    end
+    return false
+end
+
 function Dress.tick(dt)
     clock = clock + dt
+    local loading = is_loading()
     if job ~= nil then
         job.age = job.age + dt
         if job.step == "borrow" then
@@ -656,7 +696,7 @@ function Dress.tick(dt)
         else
             load_step()
         end
-    elseif wanted ~= nil and clock >= next_start then
+    elseif wanted ~= nil and clock >= next_start and not (loading and needs_loan(wanted)) then
         begin()
     elseif Dress.last ~= nil and clock >= tidy_at then
         tidy_at = clock + 5
