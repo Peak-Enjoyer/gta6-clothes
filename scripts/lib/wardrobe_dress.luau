@@ -164,8 +164,20 @@ end
 
 local borrowed = nil                 -- { key, request }: clothes of another character, asked for
 
--- What the character wears now, or nil.
-function Dress.read()
+-- The body in a list of pieces, as one text: to see whether it is still the same one.
+local function body_of(list)
+    local body = {}
+    for _, entry in ipairs(list) do
+        if entry.layer == "" then
+            body[#body + 1] = entry.item .. entry.look
+        end
+    end
+    table.sort(body)
+    return table.concat(body)
+end
+
+-- What the character wears now and its body, or nil.
+function Dress.check()
     local ped, who = me(), Dress.person().who
     if ped == nil or who == nil then
         return nil
@@ -179,7 +191,7 @@ function Dress.read()
     if #list < LEAST_BODY or not sort_out(ped, who, list) then
         return nil
     end
-    local look = {}
+    local look, body = {}, body_of(list)
     for _, entry in ipairs(list) do
         if entry.layer ~= "" then
             entry.item = own_item[entry.item] or entry.item
@@ -189,6 +201,12 @@ function Dress.read()
             end
         end
     end
+    return look, body
+end
+
+-- What the character wears now, or nil.
+function Dress.read()
+    local look = Dress.check()
     return look
 end
 
@@ -326,6 +344,7 @@ local wanted = nil                   -- the look asked for last
 local job = nil                      -- { look, who, step, age, set, request, borrow }
 local next_start = 0
 Dress.done, Dress.fails = 0, 0       -- how many changes were put on, and how many were not
+Dress.refused = 0                    -- how often borrowed clothes were not to be had
 Dress.last = nil                     -- the look on the character now, as far as this knows
 
 local function let_go(loan)
@@ -335,10 +354,53 @@ local function let_go(loan)
     end
 end
 
+-- The look put on last stays loaded, so it can go on again in a single frame. The ones before it are
+-- given back, the newest of them a change later, when surely nothing of it is worn any more.
+local ready = nil                    -- { who, key, body, request }
+local spent = {}
+
+local function release_request(request)
+    call("MISC::_RELEASE_OUTFIT_REQUEST", "h->", request)
+end
+
+local function key_of(look)
+    return Dress.pack(look) .. "|" .. (look.from or "")
+end
+
+local function remember(done)
+    if ready ~= nil then
+        table.insert(spent, ready.request)
+        while #spent > 1 do
+            release_request(table.remove(spent, 1))
+        end
+    end
+    ready = { who = done.who, key = key_of(done.look), body = done.body, request = done.request }
+end
+
+-- True when this look is loaded for this body and can go on in a single frame.
+function Dress.is_ready(look, body)
+    return ready ~= nil and ready.body == body and ready.key == key_of(look)
+end
+
+-- Puts the look that is still loaded on again, at once. False when it is another look or another body.
+function Dress.again(look, body)
+    local ped = me()
+    if ready == nil or ped == nil or job ~= nil or wanted ~= nil or ready.body ~= body or ready.who ~= Dress.person().who
+        or ready.key ~= key_of(look) or call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", ready.request) ~= true then
+        return false
+    end
+    call("INVENTORY::_APPLY_INVENTORY_ITEM_TO_PED", "h,h,b->b", ped, ready.request, false)
+    Dress.last = look
+    return true
+end
+
 local function stop(why)
     if job ~= nil then
         give_back(job.set)
         let_go(job.borrow)
+        if job.request ~= nil and job.request ~= REFUSED then
+            release_request(job.request)
+        end
         job = nil
     end
     if why ~= nil then
@@ -363,6 +425,57 @@ function Dress.busy()
     return wanted ~= nil or job ~= nil
 end
 
+-- Clothes only the game's people wear are loaded while one of their outfits is asked for. So an outfit
+-- of a model that has the piece is borrowed for as long as the piece is worn, and a while longer.
+local MOST_LENT, KEEP_LENT = 4, 10.0
+local GIVE_UP_LEND = 10              -- seconds
+local MOST_OUTFITS = 60              -- the outfits of a model are called outfit_01, outfit_02 ...
+local lent = {}                      -- model -> { request, used }
+local no_outfit = {}                 -- models that lend nothing
+local tidy_at = 0
+
+local function lend(model)
+    if lent[model] ~= nil then
+        lent[model].used = clock
+        return true
+    elseif no_outfit[model] then
+        return false
+    end
+    for i = 1, MOST_OUTFITS do
+        local request = call("VISE::_REQUEST_MODEL_OUTFIT", "u64,u32->h", model, vise.joaat(string.format("outfit_%02d", i)))
+        if request ~= nil and request ~= REFUSED then
+            lent[model] = { request = request, used = clock }
+            return true
+        end
+    end
+    no_outfit[model] = true
+    return false
+end
+
+local function lent_loaded(model)
+    return lent[model] == nil or call("MISC::_HAS_OUTFIT_REQUEST_LOADED", "h->b", lent[model].request) == true
+end
+
+-- Gives back what neither the worn look nor the last few seconds need.
+local function tidy_lent(look, all)
+    local needed, count = {}, 0
+    for _, entry in ipairs(look or {}) do
+        for _, model in ipairs(Data.lenders(entry.item) or {}) do
+            needed[model] = true
+        end
+    end
+    for _ in pairs(lent) do
+        count = count + 1
+    end
+    for model, loan in pairs(table.clone(lent)) do
+        if all or not needed[model] and (clock - loan.used > KEEP_LENT or count > MOST_LENT) then
+            let_go(loan)
+            lent[model] = nil
+            count = count - 1
+        end
+    end
+end
+
 local function insert(set, entry)
     local item = Data.KITS[entry.item] or entry.item
     local function try(look)
@@ -370,6 +483,8 @@ local function insert(set, entry)
     end
     if try(entry.look) then
         return true
+    elseif Data.lenders(entry.item) ~= nil then
+        return false -- borrowed clothes: another way to wear it would come without its fabric
     end
     for _, look in ipairs(Data.looks(entry.item) or {}) do
         if look ~= entry.look and try(look) then
@@ -423,17 +538,46 @@ local function dress_step()
             call("MISC::_REMOVE_OUTFIT_COLLECTION_ITEM", "i32,u32->b", set, tonumber(entry.item, 16))
         end
     end
+    job.body = body_of(list)
     if body < LEAST_BODY then -- without its body in the set the character would lose it
         stop("This character cannot change clothes.")
         return
     end
-    local worn, refused = { from = job.look.from }, 0
+    -- Not loaded: borrow it from somebody who wears it, then start again. Two models to try.
+    job.tries = job.tries or 0
+    local worn, refused, need = { from = job.look.from }, 0, {}
     for _, entry in ipairs(job.look) do
         if insert(set, entry) then
             worn[#worn + 1] = entry
         else
             refused = refused + 1
+            local models = Data.lenders(entry.item)
+            local model = models ~= nil and models[job.tries + 1] or nil
+            if model ~= nil and lend(model) then
+                need[#need + 1] = model
+            end
             Dress.missing[entry.item] = true
+        end
+    end
+    if refused > 0 and job.tries < 2 then
+        for _, entry in ipairs(job.look) do
+            if Data.lenders(entry.item) ~= nil then
+                Dress.missing[entry.item] = nil
+            end
+        end
+        give_back(set)
+        job.set, job.tries = nil, job.tries + 1
+        job.step, job.age, job.need = "lend", 0, need
+        return
+    end
+    if refused > 0 then
+        for _, entry in ipairs(job.look) do
+            if Dress.missing[entry.item] and Data.lenders(entry.item) ~= nil then
+                local piece = Data.find(job.who, entry.item)
+                log("not to be had: " .. (piece ~= nil and piece.name or "?") .. " " .. entry.item .. "." .. entry.look
+                    .. " from " .. table.concat(Data.lenders(entry.item), " "))
+                Dress.refused = Dress.refused + 1
+            end
         end
     end
     job.refused, job.worn = refused, refused > 0 and worn or job.look
@@ -478,6 +622,8 @@ local function load_step()
     if job.refused > 0 then
         Dress.problem = job.refused .. (job.refused == 1 and " piece is" or " pieces are") .. " not in the game right now."
     end
+    remember(job)
+    tidy_lent(job.worn, false)
     Dress.done = Dress.done + 1
     Dress.last = job.worn
     job = nil
@@ -495,6 +641,16 @@ function Dress.tick(dt)
             elseif job.age > GIVE_UP_BORROW then
                 stop("The outfit did not load in time.")
             end
+        elseif job.step == "lend" then
+            local all = true
+            for _, model in ipairs(job.need) do
+                all = all and lent_loaded(model)
+            end
+            if wanted ~= nil then
+                stop() -- something else was picked meanwhile
+            elseif all or job.age > GIVE_UP_LEND then
+                job.step, job.age = "dress", 0
+            end
         elseif job.step == "dress" then
             dress_step()
         else
@@ -502,6 +658,9 @@ function Dress.tick(dt)
         end
     elseif wanted ~= nil and clock >= next_start then
         begin()
+    elseif Dress.last ~= nil and clock >= tidy_at then
+        tidy_at = clock + 5
+        tidy_lent(Dress.last, false)
     end
 end
 
@@ -515,6 +674,12 @@ function Dress.stop(keep)
     if not keep then
         let_go(borrowed)
         borrowed = nil
+        tidy_lent(nil, true)
+        -- The one that is worn stays: its clothes would come off with it.
+        for _, request in ipairs(spent) do
+            release_request(request)
+        end
+        spent = {}
     end
 end
 

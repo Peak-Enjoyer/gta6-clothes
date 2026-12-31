@@ -12,6 +12,7 @@
 local Data = require("wardrobe_data")
 local Dress = require("wardrobe_dress")
 local View = require("wardrobe_view")
+local make_keep = require("wardrobe_keep")
 
 local MAX_OUTFITS = 25
 local TRY_AFTER = 0.22               -- seconds the highlight rests on a piece before it is tried on
@@ -27,8 +28,14 @@ return function(env)
     local before = nil               -- what was worn when the wardrobe was opened
     local try_look, try_at = nil, nil -- a look that goes on in a moment, because the highlight rests on it
     local fails = 0
+    local refusals = 0
     local shown = { title = nil, note = nil }
     local home = nil
+    local is_open = false            -- the clothes menu
+    local was_kept = false           -- your clothes were kept on when the menu was opened
+    local Keep = make_keep(function(text)
+        vise.log(string.sub("weapon_loadouts: wardrobe: " .. text, 1, 250))
+    end)
 
     -----------------------------------------------------------------------
     -- Saved outfits
@@ -126,9 +133,33 @@ return function(env)
         end
     end
 
+    -- Puts it on, and it stays on: see wardrobe_keep.
     local function keep(look)
         now = look
         try(look, true)
+        Keep.choose(who, model, look)
+    end
+
+    -- The game's own clothes, and nothing is kept on any more. Your choice is not lost.
+    local function wear_games()
+        local look = Keep.game_look(who)
+        Keep.pause(who)
+        if look == nil then
+            env.tell("Your outfit is not kept on any more. The game dresses you again next time.", 5)
+            return
+        end
+        now = look
+        try(look, true)
+        env.tell("Back in the game's outfit.", 3)
+    end
+
+    local function wear_mine_again()
+        local look = Keep.my_look(who)
+        if look ~= nil then
+            Keep.note_game(who, model, now)
+            keep(look)
+            env.tell("Your outfit is on again, and stays on.", 3)
+        end
     end
 
     local function is_worn(item)
@@ -228,8 +259,35 @@ return function(env)
         end
     end
 
+    -- Borrowed clothes that turned out not to be had are left out of the list.
+    local function gone(item)
+        return Dress.missing[item] and Data.lenders(item) ~= nil
+    end
+
+    local function all_gone(piece)
+        for _, item in ipairs(piece.items) do
+            if not gone(item.item) then
+                return false
+            end
+        end
+        return true
+    end
+
+    local function step_on(piece, dir)
+        for _ = 1, #piece.items do
+            piece.at = (piece.at - 1 + dir) % #piece.items + 1
+            if not gone(piece.items[piece.at].item) then
+                break
+            end
+        end
+        piece.style = 1
+    end
+
     local function entry_of(piece)
         settle(piece)
+        if gone(piece.items[piece.at].item) and not all_gone(piece) then
+            step_on(piece, 1)
+        end
         local item = piece.items[piece.at].item
         local looks = Data.looks(item)
         return { item = item, layer = piece.layer, look = looks ~= nil and (looks[piece.style] or looks[1]) or Data.BASE }, looks
@@ -272,6 +330,8 @@ return function(env)
         show(piece.name, piece_note(piece, place), piece.layer)
         if now ~= nil and not Dress.missing[entry.item] then
             try(Dress.with(now, who, entry), quick)
+        else
+            try(nil, quick) -- not the piece before it: that would look like this one
         end
     end
 
@@ -283,8 +343,7 @@ return function(env)
             id = piece, label = piece.name, piece = piece, place = place, mark = piece_worn(piece), dim = Dress.missing[entry.item],
             value = #piece.items > 1 and piece.at .. "/" .. #piece.items or nil, swatch = swatch(Data.color(piece.items[piece.at].color)),
             side = #piece.items > 1 and function(_, dir)
-                piece.at = (piece.at - 1 + dir) % #piece.items + 1
-                piece.style = 1
+                step_on(piece, dir)
                 page.dirty = true
                 try_piece(piece, place, false)
             end or nil,
@@ -386,7 +445,9 @@ return function(env)
                         accept = function() take_off(self, layer, "") end }
                 end
                 for i, piece in ipairs(pieces) do
-                    rows[#rows + 1] = piece_row(self, piece, i .. " of " .. #pieces .. " in " .. subs[self.strip.at].name)
+                    if not all_gone(piece) then
+                        rows[#rows + 1] = piece_row(self, piece, i .. " of " .. #pieces .. " in " .. subs[self.strip.at].name)
+                    end
                 end
                 return rows
             end,
@@ -607,7 +668,7 @@ return function(env)
     -- The first page ------------------------------------------------------
 
     local FOCUS = { tops = "T", bottoms = "L", shoes = "F", head = "H", masks = "M", glasses = "G" }
-    local COVERS = { tops = "TOVB", bottoms = "L", shoes = "FS", head = "H", masks = "M", glasses = "G", extras = "WNKIDJUPEA", full = "ZYX" }
+    local COVERS = { tops = "TOVB", bottoms = "L", shoes = "FS", head = "H", masks = "M", glasses = "G", extras = "WNKIDJUPEAQ", full = "ZYX" }
 
     local function clothes_rows()
         local rows = { { id = "ready", label = "Ready-Made Outfits", value = "Military, Hood ...", accept = open_ready, title = "Ready-Made Outfits",
@@ -623,6 +684,25 @@ return function(env)
                     layer = FOCUS[group.id], accept = function() open_group(group) end }
             end
         end
+        rows[#rows + 1] = { header = true, label = "Your Outfit" }
+        if Keep.is_on(who) then
+            rows[#rows + 1] = { id = "kept", label = "Back To The Game's Outfit", value = "Yours stays on", title = "Your outfit stays on",
+                about = "In missions and after a restart. This takes it off", accept = function()
+                    wear_games()
+                    home.dirty = true
+                end }
+        else
+            local look = Keep.my_look(who)
+            rows[#rows + 1] = { id = "kept", label = "Wear My Outfit Again", value = "The game's outfit", dim = look == nil, title = "The game's outfit",
+                about = look ~= nil and "This puts yours back on, and it stays on" or "Pick any clothes and they stay on", accept = function()
+                    if look ~= nil then
+                        wear_mine_again()
+                        home.dirty = true
+                    else
+                        env.tell("Pick any clothes first. They stay on.", 3)
+                    end
+                end }
+        end
         rows[#rows + 1] = { header = true, label = "More" }
         rows[#rows + 1] = { id = "search", label = "Search All Clothes", accept = open_search, title = "Search", about = "By name, kind or color" }
         local changed = not Dress.same(now, before)
@@ -631,6 +711,9 @@ return function(env)
             accept = function()
                 if changed then
                     keep(before)
+                    if not was_kept then
+                        Keep.pause(who)
+                    end
                     home.dirty = true
                     env.tell("Back to what you wore before.", 3)
                 else
@@ -717,6 +800,7 @@ return function(env)
     end
 
     function Wardrobe.open(dir)
+        is_open = true
         now, before, try_look, try_at = nil, nil, nil, nil
         who = nil
         read_at, reads = clock, 0
@@ -730,6 +814,7 @@ return function(env)
 
     -- What was only tried on comes off; this goes on after the menu is closed.
     function Wardrobe.close()
+        is_open = false
         put_back()
         if try_at ~= nil then
             try_at = clock
@@ -749,6 +834,7 @@ return function(env)
             return
         end
         Dress.wear(outfit.look)
+        Keep.choose(person.who, person.model, outfit.look)
         env.tell("Wearing \"" .. outfit.name .. "\".", 4)
     end
 
@@ -774,8 +860,10 @@ return function(env)
             read_at = nil
             local person = Dress.person()
             who, model = person.who, person.model
-            now = Dress.read()
+            now = Keep.whole(who, Dress.read())
             before, Dress.last, fails = now, now, Dress.fails
+            was_kept = Keep.is_on(who)
+            Keep.note_game(who, model, now)
             reads = reads + 1
             if now ~= nil then
                 home.dirty = true
@@ -795,12 +883,23 @@ return function(env)
             end
         end
         Dress.tick(dt)
+        Keep.tick(dt, is_open or try_at ~= nil)
+        if Dress.refused ~= refusals then
+            refusals = Dress.refused
+            if is_open and screen().is_open and screen().page ~= nil then
+                screen().page.dirty = true
+            end
+        end
         if Dress.fails ~= fails and now ~= nil then
             fails = Dress.fails
             -- Kept, but the game would not have it: go by what is really worn.
             if not Dress.same(now, Dress.last) and not Dress.busy() then
                 now = Dress.read() or now
                 Dress.last = now
+                -- Picked in the menu and refused: what is worn is what stays on, not the refused one.
+                if is_open and Keep.is_on(who) then
+                    Keep.choose(who, model, now)
+                end
                 if screen().is_open and screen().page ~= nil then
                     screen().page.dirty = true
                 end

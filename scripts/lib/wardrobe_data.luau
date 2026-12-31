@@ -27,6 +27,9 @@
 -- What kind each piece is and the ways it can be worn: read from the running game (build 1.0.2.1).
 -- Packed in strings: only the part that is looked at is unpacked.
 
+local More = require("wardrobe_more")
+local Lend = require("wardrobe_lenders")
+
 local Data = {}
 
 Data.BASE = "44E21C90" -- the look most pieces have
@@ -116,6 +119,7 @@ Data.GROUPS = {
         { id = "bags", name = "Bags" },
         { id = "phones", name = "Headphones" },
         { id = "armor", name = "Body Armor" },
+        { id = "gear", name = "Badges & Belts" },
     } },
     { id = "full", name = "Full Outfits", subs = {
         { id = "dresses", name = "Dresses & Jumpsuits" },
@@ -2449,6 +2453,13 @@ function Data.outfits(who, sub)
     return out
 end
 
+-- What the people of the game wear goes into the same parts as the clothes of the shops.
+for who, list in ipairs(More.PIECES) do
+    for sub, text in pairs(list) do
+        PIECES[who][sub] = (PIECES[who][sub] or "") .. text
+    end
+end
+
 local color_names = nil
 function Data.color(number)
     if color_names == nil then
@@ -2456,6 +2467,9 @@ function Data.color(number)
         for name in string.gmatch(COLORS, "[^|]+") do
             color_names[#color_names + 1] = name
         end
+    end
+    if number > 0x800 then -- clothes of the game's people have no names for their colours
+        return "Style " .. number - 0x800
     end
     return color_names[number] or ""
 end
@@ -2472,11 +2486,20 @@ end
 -- The pieces of one part of the shop: { { name, layer, sub, items = { { item, color } ... } } ... }
 -- The same tables every time, so a picked colour is remembered.
 local opened = { {}, {} }
+local function by_name(a, b) -- "Jeans 2" before "Jeans 10"
+    return a.sort < b.sort
+end
 function Data.pieces(who, sub)
     if opened[who][sub] == nil then
         local out = {}
         for line in string.gmatch(PIECES[who][sub] or "", "[^\n]+") do
-            out[#out + 1] = read_piece(line, sub)
+            local piece = read_piece(line, sub)
+            piece.sort = string.gsub(string.lower(piece.name), "%d+", function(n) return string.rep("0", 6 - #n) .. n end)
+                .. string.format("~%04d", #out)
+            out[#out + 1] = piece
+        end
+        if More.PIECES[who][sub] ~= nil then
+            table.sort(out, by_name)
         end
         opened[who][sub] = out
     end
@@ -2498,7 +2521,8 @@ function Data.has(who, sub)
 end
 
 -- Which piece an item is, and the number of its colour. nil when it is not in the shop.
-function Data.find(who, item)
+local found = { {}, {} }
+local function look_for(who, item)
     for sub, text in pairs(PIECES[who]) do
         local from = 1
         while true do
@@ -2524,6 +2548,39 @@ function Data.find(who, item)
         end
     end
     return nil
+end
+
+function Data.find(who, item)
+    local known = found[who][item]
+    if known == nil then
+        local piece, at = look_for(who, item)
+        known = { piece, at }
+        found[who][item] = known
+    end
+    return known[1], known[2]
+end
+
+-- The models whose people wear a piece, or nil when the shops have it: { "0x...", "0x..." }
+local lenders = nil
+function Data.lenders(item)
+    if lenders == nil then
+        lenders = {}
+        for name, first, second in string.gmatch(Lend.PINS, "(%x%x%x%x%x%x%x%x)(%x%x%x)(%x%x%x)") do
+            lenders[name] = first .. second
+        end
+    end
+    local pair = lenders[item]
+    if pair == nil then
+        return nil
+    end
+    local out = {}
+    for number in string.gmatch(pair, "%x%x%x") do
+        local at = tonumber(number, 16) * 16
+        if number ~= "FFF" then
+            out[#out + 1] = "0x" .. string.sub(Lend.MODELS, at + 1, at + 16)
+        end
+    end
+    return out
 end
 
 -- Pieces with all these words in their name or the names of their colours.
@@ -2567,6 +2624,13 @@ function Data.looks(item)
         look_of = {}
         for name, set in string.gmatch(Data.LOOKS, "(%x%x%x%x%x%x%x%x)(%d+)") do
             look_of[name] = tonumber(set)
+        end
+        local before = #Data.LOOK_SETS
+        for i, set in ipairs(Lend.LOOK_SETS) do
+            Data.LOOK_SETS[before + i] = set
+        end
+        for name, set in string.gmatch(Lend.LOOKS, "(%x%x%x%x%x%x%x%x)(%d+)") do
+            look_of[name] = before + tonumber(set)
         end
     end
     local set = Data.LOOK_SETS[look_of[item] or 0]
